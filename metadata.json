@@ -1,0 +1,5 @@
+{
+  "name": "Body Dimension Tracker",
+  "description": "A web application that detects real-time human body dimensions using the webcam and MediaPipe.",
+  "requestFramePermissions": ["camera", "microphone"]
+}
