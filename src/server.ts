@@ -110,16 +110,6 @@ interface Point2D {
   visibility?: number;
 }
 
-interface ClothContour {
-  shOutL: number;
-  shOutR: number;
-  chestHalf: number;
-  waistHalf: number;
-  hemHalf: number;
-  cuffHalfL: number;
-  cuffHalfR: number;
-}
-
 interface SellerPosePayload {
   sL: Point2D;
   sR: Point2D;
@@ -132,7 +122,6 @@ interface SellerPosePayload {
   nose?: Point2D;
   mouthL?: Point2D;
   mouthR?: Point2D;
-  contour?: ClothContour;
   hipsVisible: boolean;
 }
 
@@ -213,34 +202,6 @@ function parsePoint(raw: unknown): Point2D | null {
   return out;
 }
 
-function parseContour(raw: unknown): ClothContour | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const c = raw as Record<string, unknown>;
-  const inRange = (val: unknown, min: number, max: number): number | null => {
-    if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max) return null;
-    return Math.round(val * 1000) / 1000;
-  };
-  const shOutL = inRange(c['shOutL'], 0.02, 0.45);
-  const shOutR = inRange(c['shOutR'], 0.02, 0.45);
-  const chestHalf = inRange(c['chestHalf'], 0.25, 0.95);
-  const waistHalf = inRange(c['waistHalf'], 0.22, 0.95);
-  const hemHalf = inRange(c['hemHalf'], 0.22, 0.95);
-  const cuffHalfL = inRange(c['cuffHalfL'], 0.06, 0.35);
-  const cuffHalfR = inRange(c['cuffHalfR'], 0.06, 0.35);
-  if (
-    shOutL === null ||
-    shOutR === null ||
-    chestHalf === null ||
-    waistHalf === null ||
-    hemHalf === null ||
-    cuffHalfL === null ||
-    cuffHalfR === null
-  ) {
-    return null;
-  }
-  return { shOutL, shOutR, chestHalf, waistHalf, hemHalf, cuffHalfL, cuffHalfR };
-}
-
 /**
  * Server-Sent Events stream synchronizing the seller's live body pose,
  * extracted cloth cutout, and buyer measurements in real time across devices.
@@ -316,10 +277,6 @@ app.post('/api/tryon/seller-pose', (req, res) => {
   for (const key of optionalKeys) {
     const parsed = parsePoint(rawPose[key]);
     if (parsed) pose[key] = parsed;
-  }
-  const contour = parseContour(rawPose['contour']);
-  if (contour) {
-    pose.contour = contour;
   }
 
   const state = getTryOnRoom(room);

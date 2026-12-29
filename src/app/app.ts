@@ -34,16 +34,6 @@ interface Point2D {
   visibility?: number;
 }
 
-interface ClothContour {
-  shOutL: number;
-  shOutR: number;
-  chestHalf: number;
-  waistHalf: number;
-  hemHalf: number;
-  cuffHalfL: number;
-  cuffHalfR: number;
-}
-
 interface PoseQuad {
   sL: Point2D;
   sR: Point2D;
@@ -56,7 +46,6 @@ interface PoseQuad {
   nose?: Point2D;
   mouthL?: Point2D;
   mouthR?: Point2D;
-  contour?: ClothContour;
   hipsVisible: boolean;
 }
 
@@ -85,7 +74,6 @@ interface GarmentEndpoints {
   sleeveLLen: number;
   sleeveRAngle: number;
   sleeveRLen: number;
-  snapped?: boolean;
 }
 
 interface BodyMeasurements {
@@ -99,14 +87,13 @@ interface BodyMeasurements {
 const AGORA_APP_ID = '797f7f34c7004f6b875664d22987f442';
 const CHANNEL_NAME = 'virtual-tryon-demo';
 
-// Canonical garment texture space: normalized torso spans x=[48..192] (w=144), y=[46..214] (h=168).
+// Canonical garment texture space: shoulders sit at (64,46)-(176,46), hips at (64,214)-(176,214).
 const CLOTH_W = 240;
 const CLOTH_H = 260;
 const CANON_MID_X = 120;
 const CANON_TOP_Y = 46;
+const CANON_SHOULDER_W = 112;
 const CANON_TORSO_H = 168;
-const CANON_TORSO_LEFT = 48;
-const CANON_TORSO_W = 144;
 
 // Canonical independent sleeve texture space (shoulder cap at top, cuff at bottom).
 const SLEEVE_W = 104;
@@ -172,9 +159,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
 
   private lastPoseLandmarks: NormalizedLandmark[] | null = null;
   private smoothedLocalQuad: PoseQuad | null = null;
-  private smoothedLocalEndpoints: GarmentEndpoints | null = null;
   private latestSellerPose: PoseQuad | null = null;
-  private lastSellerContour: ClothContour | null = null;
 
   // Offscreen canonical cloth & independent sleeve canvases
   private sellerClothCanvas: HTMLCanvasElement | null = null;
@@ -195,13 +180,12 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
   private buyerCompositeCanvas: HTMLCanvasElement | null = null;
   private buyerCompositeCtx: CanvasRenderingContext2D | null = null;
 
-  // Reusable MediaPipe segmentation alpha mask canvas & raw float field for outer-edge snapping
+  // Reusable MediaPipe segmentation alpha mask canvas (used to clip wall/background bleed)
   private segMaskCanvas: HTMLCanvasElement | null = null;
   private segMaskCtx: CanvasRenderingContext2D | null = null;
   private segMaskSoftCanvas: HTMLCanvasElement | null = null;
   private segMaskSoftCtx: CanvasRenderingContext2D | null = null;
   private segMaskImageData: ImageData | null = null;
-  private segMaskConfidence: Float32Array | null = null;
   private hasSegMask = false;
 
   // Tiny canvas for fast ambient lighting luminance sampling
@@ -257,7 +241,6 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       this.segMaskCanvas = seg.c;
       this.segMaskCtx = seg.ctx;
       this.segMaskImageData = seg.ctx ? seg.ctx.createImageData(SEG_MASK_W, SEG_MASK_H) : null;
-      this.segMaskConfidence = new Float32Array(SEG_MASK_W * SEG_MASK_H);
 
       const segSoft = makeCanvas(SEG_MASK_W, SEG_MASK_H);
       this.segMaskSoftCanvas = segSoft.c;
@@ -491,10 +474,8 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     this.role.set(selectedRole);
     this.inCall.set(true);
     this.smoothedLocalQuad = null;
-    this.smoothedLocalEndpoints = null;
     this.lastPoseLandmarks = null;
     this.latestSellerPose = null;
-    this.lastSellerContour = null;
     this.hasExtractedBuyerCloth = false;
     this.hasExtractedBuyerSleeves = false;
     this.hasSegMask = false;
@@ -764,10 +745,8 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     this.remoteAudioTrack = null;
     this.hasRemoteVideo.set(false);
     this.smoothedLocalQuad = null;
-    this.smoothedLocalEndpoints = null;
     this.lastPoseLandmarks = null;
     this.latestSellerPose = null;
-    this.lastSellerContour = null;
     this.fallbackClothImage = null;
     this.hasExtractedBuyerCloth = false;
     this.hasExtractedBuyerSleeves = false;
@@ -860,6 +839,10 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
         this.lastDetectTimestamp = nowTs;
         try {
           const poseResult = this.poseLandmarker.detectForVideo(video, nowTs);
+          if (poseResult.landmarks && poseResult.landmarks.length > 0) {
+            this.lastPoseLandmarks = poseResult.landmarks[0];
+            this.processLocalPose(this.lastPoseLandmarks, w, h);
+          }
           const segMask = poseResult.segmentationMasks?.[0];
           if (segMask) {
             try {
@@ -868,22 +851,8 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
               segMask.close();
             }
           }
-          if (poseResult.landmarks && poseResult.landmarks.length > 0) {
-            this.lastPoseLandmarks = poseResult.landmarks[0];
-            this.processLocalPose(this.lastPoseLandmarks, w, h);
-          }
         } catch {
           // Retain previous landmarks & mask if a single frame fails.
-        }
-      }
-
-      // Compute & smooth the local user's outer body/cloth endpoints (snapped to the real silhouette edge!).
-      let localEp: GarmentEndpoints | null = null;
-      if (this.smoothedLocalQuad) {
-        const rawEp = this.computeGarmentEndpoints(this.smoothedLocalQuad, w, h, true);
-        if (rawEp) {
-          localEp = this.smoothEndpoints(this.smoothedLocalEndpoints, rawEp, 0.4);
-          this.smoothedLocalEndpoints = localEp;
         }
       }
 
@@ -892,65 +861,67 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       canvasCtx.drawImage(video, 0, 0, w, h);
 
       if (this.role() === 'seller') {
-        if (this.smoothedLocalQuad && localEp && this.sellerClothCanvas && this.sellerClothCtx) {
-          // Record Seller's snapped outer contour ratios so Buyer samples the exact same cloth edges.
-          this.lastSellerContour = this.extractContourRatios(localEp, this.smoothedLocalQuad, w, h);
-
+        // Extract real garment pixels (torso + independent sleeves) from the CLEAN video element
+        if (this.smoothedLocalQuad && this.sellerClothCanvas && this.sellerClothCtx) {
           const now = performance.now();
           if (now - this.lastClothDrawMs >= 50) {
             this.lastClothDrawMs = now;
-            const torsoOk = this.extractTorsoToCanvas(
-              video,
-              w,
-              h,
-              localEp,
-              this.sellerClothCtx,
-              this.hasSegMask,
-            );
-            if (torsoOk) {
-              if (this.sellerSleeveLCtx) {
-                this.extractSleeveToCanvas(
-                  video,
-                  w,
-                  h,
-                  localEp,
-                  'left',
-                  this.sellerSleeveLCtx,
-                  this.hasSegMask,
-                );
-              }
-              if (this.sellerSleeveRCtx) {
-                this.extractSleeveToCanvas(
-                  video,
-                  w,
-                  h,
-                  localEp,
-                  'right',
-                  this.sellerSleeveRCtx,
-                  this.hasSegMask,
-                );
-              }
-              if (this.sellerPreviewCanvas && this.sellerPreviewCtx) {
-                this.composeSellerPreview(localEp, this.sellerPreviewCtx);
-                this.uploadClothSnapshot(this.sellerPreviewCanvas);
-              } else {
-                this.uploadClothSnapshot(this.sellerClothCanvas);
+            const ep = this.computeGarmentEndpoints(this.smoothedLocalQuad, w, h);
+            if (ep) {
+              const torsoOk = this.extractTorsoToCanvas(
+                video,
+                w,
+                h,
+                ep,
+                this.sellerClothCtx,
+                this.hasSegMask,
+              );
+              if (torsoOk) {
+                if (this.sellerSleeveLCtx) {
+                  this.extractSleeveToCanvas(
+                    video,
+                    w,
+                    h,
+                    ep,
+                    'left',
+                    this.sellerSleeveLCtx,
+                    this.hasSegMask,
+                  );
+                }
+                if (this.sellerSleeveRCtx) {
+                  this.extractSleeveToCanvas(
+                    video,
+                    w,
+                    h,
+                    ep,
+                    'right',
+                    this.sellerSleeveRCtx,
+                    this.hasSegMask,
+                  );
+                }
+                if (this.sellerPreviewCanvas && this.sellerPreviewCtx) {
+                  this.composeSellerPreview(ep, this.sellerPreviewCtx);
+                  this.uploadClothSnapshot(this.sellerPreviewCanvas);
+                } else {
+                  this.uploadClothSnapshot(this.sellerClothCanvas);
+                }
               }
             }
           }
 
+          // Highlight the real cloth endpoint seams on the Seller's preview canvas.
           if (this.showTrackingLines()) {
-            this.drawGarmentOutline(canvasCtx, localEp, true);
+            this.drawGarmentOutline(canvasCtx, this.smoothedLocalQuad, w, h, true);
           }
         }
       } else if (this.role() === 'buyer') {
-        // Primary path: sample Seller's live Agora video stream using Seller's synced silhouette endpoints.
+        // Primary path: sample Seller's live Agora video stream (zero-lag 30 FPS) using exact cloth endpoints.
         if (this.transferEnabled() && this.latestSellerPose && this.buyerClothCtx) {
           const remoteVid = this.remoteHiddenVideo?.nativeElement;
           if (remoteVid && remoteVid.readyState >= 2 && remoteVid.videoWidth > 0) {
             const rvW = remoteVid.videoWidth;
             const rvH = remoteVid.videoHeight;
-            const sellerEp = this.computeGarmentEndpoints(this.latestSellerPose, rvW, rvH, false);
+            const sellerEp = this.computeGarmentEndpoints(this.latestSellerPose, rvW, rvH);
             if (sellerEp) {
               const ok = this.extractTorsoToCanvas(
                 remoteVid,
@@ -993,48 +964,49 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
           }
         }
 
-        // Wrap Seller's contour-normalized garment strictly onto Buyer's silhouette-snapped outer endpoints.
-        if (this.transferEnabled() && localEp) {
-          const useLiveSplit =
-            this.hasExtractedBuyerCloth &&
-            this.hasExtractedBuyerSleeves &&
-            this.buyerClothCanvas &&
-            this.buyerSleeveLCanvas &&
-            this.buyerSleeveRCanvas;
+        // Wrap the Seller's extracted real garment onto the Buyer's live body (torso + independent sleeves).
+        if (this.transferEnabled() && this.smoothedLocalQuad) {
+          const buyerEp = this.computeGarmentEndpoints(this.smoothedLocalQuad, w, h);
+          if (buyerEp) {
+            const useLiveSplit =
+              this.hasExtractedBuyerCloth &&
+              this.hasExtractedBuyerSleeves &&
+              this.buyerClothCanvas &&
+              this.buyerSleeveLCanvas &&
+              this.buyerSleeveRCanvas;
 
-          if (useLiveSplit) {
-            this.updateAmbientLumaGain(this.buyerClothCanvas!, video, w, h, localEp);
-            this.drawWarpedGarmentOnBuyer(
-              canvasCtx,
-              this.buyerClothCanvas!,
-              this.buyerSleeveLCanvas,
-              this.buyerSleeveRCanvas,
-              localEp,
-              w,
-              h,
-              false,
-            );
-          } else if (this.fallbackClothImage) {
-            this.updateAmbientLumaGain(this.fallbackClothImage, video, w, h, localEp);
-            this.drawWarpedGarmentOnBuyer(
-              canvasCtx,
-              this.fallbackClothImage,
-              null,
-              null,
-              localEp,
-              w,
-              h,
-              true,
-            );
+            if (useLiveSplit) {
+              this.updateAmbientLumaGain(this.buyerClothCanvas!, video, w, h, buyerEp);
+              this.drawWarpedGarmentOnBuyer(
+                canvasCtx,
+                this.buyerClothCanvas!,
+                this.buyerSleeveLCanvas,
+                this.buyerSleeveRCanvas,
+                buyerEp,
+                w,
+                h,
+              );
+            } else if (this.fallbackClothImage) {
+              this.updateAmbientLumaGain(this.fallbackClothImage, video, w, h, buyerEp);
+              this.drawWarpedGarmentOnBuyer(
+                canvasCtx,
+                this.fallbackClothImage,
+                null,
+                null,
+                buyerEp,
+                w,
+                h,
+              );
+            }
           }
         }
 
-        if (this.showTrackingLines() && localEp) {
-          this.drawGarmentOutline(canvasCtx, localEp, false);
+        if (this.showTrackingLines() && this.smoothedLocalQuad) {
+          this.drawGarmentOutline(canvasCtx, this.smoothedLocalQuad, w, h, false);
         }
       }
 
-      // Draw faint underlying skeleton connectors so outer cloth/body endpoints stay crisp & clear.
+      // Draw subtle underlying skeleton connectors when enabled.
       if (this.showTrackingLines() && this.lastPoseLandmarks) {
         this.drawSkeleton(canvasCtx, this.lastPoseLandmarks);
       }
@@ -1059,22 +1031,17 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
 
     const floats = mask.getAsFloat32Array();
     const out = this.segMaskImageData.data;
-    const confBuf = this.segMaskConfidence;
 
     for (let y = 0; y < SEG_MASK_H; y++) {
       const sy = Math.min(srcH - 1, Math.floor((y / SEG_MASK_H) * srcH));
       const rowOffset = sy * srcW;
-      const dstRow = y * SEG_MASK_W;
       for (let x = 0; x < SEG_MASK_W; x++) {
         const sx = Math.min(srcW - 1, Math.floor((x / SEG_MASK_W) * srcW));
         const conf = floats[rowOffset + sx] ?? 0;
-        if (confBuf) {
-          confBuf[dstRow + x] = conf;
-        }
         // Smoothstep-style confidence ramp eliminates jagged halo & keeps cloth edges crisp.
         const norm = Math.max(0, Math.min(1, (conf - 0.30) / 0.38));
         const alpha = Math.round(norm * norm * (3 - 2 * norm) * 255);
-        const i = (dstRow + x) * 4;
+        const i = (y * SEG_MASK_W + x) * 4;
         out[i] = 255;
         out[i + 1] = 255;
         out[i + 2] = 255;
@@ -1097,79 +1064,6 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.hasSegMask = true;
-  }
-
-  private sampleMaskConfidence(px: number, py: number, vw: number, vh: number): number {
-    const buf = this.segMaskConfidence;
-    if (!buf || vw <= 0 || vh <= 0) return 0;
-    const fx = (px / vw) * (SEG_MASK_W - 1);
-    const fy = (py / vh) * (SEG_MASK_H - 1);
-    if (fx < 0 || fy < 0 || fx > SEG_MASK_W - 1 || fy > SEG_MASK_H - 1) return 0;
-
-    const x0 = Math.floor(fx);
-    const y0 = Math.floor(fy);
-    const x1 = Math.min(SEG_MASK_W - 1, x0 + 1);
-    const y1 = Math.min(SEG_MASK_H - 1, y0 + 1);
-    const tx = fx - x0;
-    const ty = fy - y0;
-
-    const v00 = buf[y0 * SEG_MASK_W + x0];
-    const v10 = buf[y0 * SEG_MASK_W + x1];
-    const v01 = buf[y1 * SEG_MASK_W + x0];
-    const v11 = buf[y1 * SEG_MASK_W + x1];
-    const top = v00 + (v10 - v00) * tx;
-    const bot = v01 + (v11 - v01) * tx;
-    return top + (bot - top) * ty;
-  }
-
-  /**
-   * Walks outward from an interior body point along (dirX, dirY) through the live
-   * segmentation confidence field to locate the exact sub-pixel outer body/cloth boundary.
-   */
-  private raycastMaskEdge(
-    startX: number,
-    startY: number,
-    dirX: number,
-    dirY: number,
-    minDist: number,
-    maxDist: number,
-    fallbackDist: number,
-    vw: number,
-    vh: number,
-    threshold = 0.48,
-  ): number {
-    if (!this.hasSegMask || !this.segMaskConfidence || maxDist <= minDist) {
-      return fallbackDist;
-    }
-
-    const step = 2.5;
-    let enteredBody = false;
-    let prevVal = this.sampleMaskConfidence(startX, startY, vw, vh);
-    if (prevVal >= threshold) enteredBody = true;
-
-    for (let d = step; d <= maxDist; d += step) {
-      const x = startX + dirX * d;
-      const y = startY + dirY * d;
-      if (x < 2 || x > vw - 3 || y < 2 || y > vh - 3) {
-        return Math.max(minDist, Math.min(maxDist, d));
-      }
-      const val = this.sampleMaskConfidence(x, y, vw, vh);
-      if (!enteredBody) {
-        if (val >= threshold) {
-          enteredBody = true;
-        }
-        prevVal = val;
-        continue;
-      }
-      if (d >= minDist && val < threshold) {
-        const denom = Math.max(0.001, prevVal - val);
-        const frac = Math.max(0, Math.min(1, (prevVal - threshold) / denom));
-        return Math.max(minDist, d - step + frac * step);
-      }
-      prevVal = val;
-    }
-
-    return enteredBody ? maxDist : fallbackDist;
   }
 
   private computePoseQuad(landmarks: NormalizedLandmark[]): PoseQuad | null {
@@ -1218,6 +1112,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       hL = { x: lH.x, y: lH.y, visibility: lH.visibility };
       hR = { x: rH.x, y: rH.y, visibility: rH.visibility };
     } else {
+      // Estimate hips smoothly below shoulders when seated / chest-up in front of a webcam.
       const perpX = -dy / shoulderW;
       const perpY = dx / shoulderW;
       const torsoLen = shoulderW * 1.4;
@@ -1262,46 +1157,6 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     };
   }
 
-  private smoothEndpoints(
-    prev: GarmentEndpoints | null,
-    next: GarmentEndpoints,
-    alpha: number,
-  ): GarmentEndpoints {
-    if (!prev) return next;
-    const lp = (a: Point2D, b: Point2D): Point2D => ({
-      x: a.x + (b.x - a.x) * alpha,
-      y: a.y + (b.y - a.y) * alpha,
-    });
-    const ls = (a: number, b: number) => a + (b - a) * alpha;
-    return {
-      collarCenter: lp(prev.collarCenter, next.collarCenter),
-      neckL: lp(prev.neckL, next.neckL),
-      neckR: lp(prev.neckR, next.neckR),
-      shL: lp(prev.shL, next.shL),
-      shR: lp(prev.shR, next.shR),
-      armpitL: lp(prev.armpitL, next.armpitL),
-      armpitR: lp(prev.armpitR, next.armpitR),
-      cuffOuterL: lp(prev.cuffOuterL, next.cuffOuterL),
-      cuffInnerL: lp(prev.cuffInnerL, next.cuffInnerL),
-      cuffOuterR: lp(prev.cuffOuterR, next.cuffOuterR),
-      cuffInnerR: lp(prev.cuffInnerR, next.cuffInnerR),
-      waistL: lp(prev.waistL, next.waistL),
-      waistR: lp(prev.waistR, next.waistR),
-      hemL: lp(prev.hemL, next.hemL),
-      hemR: lp(prev.hemR, next.hemR),
-      hemMid: lp(prev.hemMid, next.hemMid),
-      shoulderAngle: ls(prev.shoulderAngle, next.shoulderAngle),
-      shoulderW: ls(prev.shoulderW, next.shoulderW),
-      torsoH: ls(prev.torsoH, next.torsoH),
-      yawOffset: ls(prev.yawOffset, next.yawOffset),
-      sleeveLAngle: ls(prev.sleeveLAngle, next.sleeveLAngle),
-      sleeveLLen: ls(prev.sleeveLLen, next.sleeveLLen),
-      sleeveRAngle: ls(prev.sleeveRAngle, next.sleeveRAngle),
-      sleeveRLen: ls(prev.sleeveRLen, next.sleeveRLen),
-      snapped: next.snapped,
-    };
-  }
-
   private processLocalPose(landmarks: NormalizedLandmark[], w: number, h: number) {
     const quad = this.computePoseQuad(landmarks);
     if (!quad) return;
@@ -1333,10 +1188,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
           this.clothLiveStatus.set('Capturing your clothes live');
         });
       }
-      const outboundPose: PoseQuad = this.lastSellerContour
-        ? { ...this.smoothedLocalQuad, contour: this.lastSellerContour }
-        : this.smoothedLocalQuad;
-      this.sendSellerPoseToRoom(outboundPose);
+      this.sendSellerPoseToRoom(this.smoothedLocalQuad);
     } else if (this.role() === 'buyer') {
       if (!this.buyerPoseDetected()) {
         this.ngZone.run(() => this.buyerPoseDetected.set(true));
@@ -1345,44 +1197,11 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  private extractContourRatios(ep: GarmentEndpoints, pose: PoseQuad, w: number, h: number): ClothContour {
-    const sL = { x: pose.sL.x * w, y: pose.sL.y * h };
-    const sR = { x: pose.sR.x * w, y: pose.sR.y * h };
-    const shW = Math.max(24, Math.hypot(sR.x - sL.x, sR.y - sL.y));
-    const ux = (sR.x - sL.x) / shW;
-    const uy = (sR.y - sL.y) / shW;
-    const clampR = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-
-    const shOutL = ((sL.x - ep.shL.x) * ux + (sL.y - ep.shL.y) * uy) / shW;
-    const shOutR = ((ep.shR.x - sR.x) * ux + (ep.shR.y - sR.y) * uy) / shW;
-    const chestHalf = Math.hypot(ep.armpitR.x - ep.armpitL.x, ep.armpitR.y - ep.armpitL.y) / (2 * shW);
-    const waistHalf = Math.hypot(ep.waistR.x - ep.waistL.x, ep.waistR.y - ep.waistL.y) / (2 * shW);
-    const hemHalf = Math.hypot(ep.hemR.x - ep.hemL.x, ep.hemR.y - ep.hemL.y) / (2 * shW);
-    const cuffHalfL = Math.hypot(ep.cuffOuterL.x - ep.cuffInnerL.x, ep.cuffOuterL.y - ep.cuffInnerL.y) / (2 * shW);
-    const cuffHalfR = Math.hypot(ep.cuffOuterR.x - ep.cuffInnerR.x, ep.cuffOuterR.y - ep.cuffInnerR.y) / (2 * shW);
-
-    return {
-      shOutL: clampR(shOutL, 0.04, 0.42),
-      shOutR: clampR(shOutR, 0.04, 0.42),
-      chestHalf: clampR(chestHalf, 0.28, 0.9),
-      waistHalf: clampR(waistHalf, 0.25, 0.9),
-      hemHalf: clampR(hemHalf, 0.25, 0.9),
-      cuffHalfL: clampR(cuffHalfL, 0.08, 0.32),
-      cuffHalfR: clampR(cuffHalfR, 0.08, 0.32),
-    };
-  }
-
   /**
-   * Computes outer cloth/body endpoints (collar, shoulders, sleeve cuffs, chest, waist, hem).
-   * When snapToMask is true, rays are cast outward from skeletal joints straight to the real
-   * outer silhouette edge of the person's body or clothes so mapping never floats or clips.
+   * Computes actual outer cloth endpoints (collar below mouth/chin, shoulder seams,
+   * sleeve cuff corners aligned with elbow/wrist vectors, armpits, waist, and curved hem).
    */
-  private computeGarmentEndpoints(
-    pose: PoseQuad,
-    w: number,
-    h: number,
-    snapToMask: boolean,
-  ): GarmentEndpoints | null {
+  private computeGarmentEndpoints(pose: PoseQuad, w: number, h: number): GarmentEndpoints | null {
     const sL = { x: pose.sL.x * w, y: pose.sL.y * h };
     const sR = { x: pose.sR.x * w, y: pose.sR.y * h };
     const hL = { x: pose.hL.x * w, y: pose.hL.y * h };
@@ -1395,6 +1214,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
 
     const ux = dx / shoulderW;
     const uy = dy / shoulderW;
+    // Perpendicular vector pointing down along the torso
     const px = -uy;
     const py = ux;
 
@@ -1402,9 +1222,8 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     const midH = { x: (hL.x + hR.x) / 2, y: (hL.y + hR.y) / 2 };
     const torsoH = Math.max(Math.hypot(midH.x - midS.x, midH.y - midS.y), shoulderW * 1.12);
     const shoulderAngle = Math.atan2(dy, dx);
-    const hipW = Math.hypot(hR.x - hL.x, hR.y - hL.y);
 
-    // Subtle yaw offset (curves chest center slightly when head/nose turns)
+    // Subtle yaw offset (turns garment center slightly as head/nose turns)
     let yawOffset = 0;
     if (pose.nose) {
       const nPx = pose.nose.x * w - midS.x;
@@ -1419,206 +1238,58 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       const mMidX = ((pose.mouthL.x + pose.mouthR.x) / 2) * w;
       const mMidY = ((pose.mouthL.y + pose.mouthR.y) / 2) * h;
       const mouthToShoulder = (midS.x - mMidX) * px + (midS.y - mMidY) * py;
+      // Place neckline well below mouth/chin
       collarDepth = Math.max(
         shoulderW * 0.05,
         Math.min(shoulderW * 0.24, shoulderW * 0.16 - mouthToShoulder * 0.12),
       );
     }
+
     const collarCenter: Point2D = {
       x: midS.x + px * collarDepth,
       y: midS.y + py * collarDepth,
     };
 
-    const canSnap = snapToMask && this.hasSegMask && Boolean(this.segMaskConfidence);
-    const contour = !snapToMask ? pose.contour : undefined;
-
-    // 1. Neck / collar shoulder-seam endpoints (snapped upward to real top cloth/shoulder edge)
     const neckSpread = shoulderW * 0.22;
-    let neckLiftL = shoulderW * 0.06;
-    let neckLiftR = shoulderW * 0.06;
-    const neckBaseL = { x: midS.x - ux * neckSpread, y: midS.y - uy * neckSpread };
-    const neckBaseR = { x: midS.x + ux * neckSpread, y: midS.y + uy * neckSpread };
-    if (canSnap) {
-      neckLiftL = this.raycastMaskEdge(
-        neckBaseL.x + px * shoulderW * 0.08,
-        neckBaseL.y + py * shoulderW * 0.08,
-        -px,
-        -py,
-        shoulderW * 0.04,
-        shoulderW * 0.22,
-        shoulderW * 0.14,
-        w,
-        h,
-      ) - shoulderW * 0.08;
-      neckLiftR = this.raycastMaskEdge(
-        neckBaseR.x + px * shoulderW * 0.08,
-        neckBaseR.y + py * shoulderW * 0.08,
-        -px,
-        -py,
-        shoulderW * 0.04,
-        shoulderW * 0.22,
-        shoulderW * 0.14,
-        w,
-        h,
-      ) - shoulderW * 0.08;
-      neckLiftL = Math.max(shoulderW * 0.02, Math.min(shoulderW * 0.14, neckLiftL));
-      neckLiftR = Math.max(shoulderW * 0.02, Math.min(shoulderW * 0.14, neckLiftR));
-    }
-    const neckL: Point2D = { x: neckBaseL.x - px * neckLiftL, y: neckBaseL.y - py * neckLiftL };
-    const neckR: Point2D = { x: neckBaseR.x - px * neckLiftR, y: neckBaseR.y - py * neckLiftR };
+    const neckL: Point2D = {
+      x: midS.x - ux * neckSpread - px * (shoulderW * 0.05),
+      y: midS.y - uy * neckSpread - py * (shoulderW * 0.05),
+    };
+    const neckR: Point2D = {
+      x: midS.x + ux * neckSpread - px * (shoulderW * 0.05),
+      y: midS.y + uy * neckSpread - py * (shoulderW * 0.05),
+    };
 
-    // 2. Outer shoulder endpoints (raycast outward from shoulder joints to real silhouette edge!)
-    let shOutL = contour ? contour.shOutL * shoulderW : shoulderW * 0.15;
-    let shOutR = contour ? contour.shOutR * shoulderW : shoulderW * 0.15;
-    if (canSnap) {
-      shOutL = this.raycastMaskEdge(
-        sL.x + px * shoulderW * 0.03,
-        sL.y + py * shoulderW * 0.03,
-        -ux,
-        -uy,
-        shoulderW * 0.05,
-        shoulderW * 0.36,
-        shoulderW * 0.15,
-        w,
-        h,
-      );
-      shOutR = this.raycastMaskEdge(
-        sR.x + px * shoulderW * 0.03,
-        sR.y + py * shoulderW * 0.03,
-        ux,
-        uy,
-        shoulderW * 0.05,
-        shoulderW * 0.36,
-        shoulderW * 0.15,
-        w,
-        h,
-      );
-    }
-    const shLift = shoulderW * 0.04;
+    // Expanded outer shoulder seam endpoints (captures full shoulder cap fabric)
+    const shPad = shoulderW * 0.15;
+    const shLift = shoulderW * 0.05;
     const shL: Point2D = {
-      x: sL.x - ux * shOutL - px * shLift,
-      y: sL.y - uy * shOutL - py * shLift,
+      x: sL.x - ux * shPad - px * shLift,
+      y: sL.y - uy * shPad - py * shLift,
     };
     const shR: Point2D = {
-      x: sR.x + ux * shOutR - px * shLift,
-      y: sR.y + uy * shOutR - py * shLift,
+      x: sR.x + ux * shPad - px * shLift,
+      y: sR.y + uy * shPad - py * shLift,
     };
 
-    // 3. Chest / armpit outer edges (t = 0.28)
-    const chestT = 0.28;
-    const chestMidX = midS.x + (midH.x - midS.x) * chestT;
-    const chestMidY = midS.y + (midH.y - midS.y) * chestT;
-    const defaultChestHalf = shoulderW * 0.51;
-    let chestHalfL = contour ? contour.chestHalf * shoulderW : defaultChestHalf;
-    let chestHalfR = contour ? contour.chestHalf * shoulderW : defaultChestHalf;
-    if (canSnap) {
-      chestHalfL = this.raycastMaskEdge(
-        chestMidX,
-        chestMidY,
-        -ux,
-        -uy,
-        shoulderW * 0.34,
-        shoulderW * 0.72,
-        defaultChestHalf,
-        w,
-        h,
-      );
-      chestHalfR = this.raycastMaskEdge(
-        chestMidX,
-        chestMidY,
-        ux,
-        uy,
-        shoulderW * 0.34,
-        shoulderW * 0.72,
-        defaultChestHalf,
-        w,
-        h,
-      );
-    }
-    const armpitL: Point2D = { x: chestMidX - ux * chestHalfL, y: chestMidY - uy * chestHalfL };
-    const armpitR: Point2D = { x: chestMidX + ux * chestHalfR, y: chestMidY + uy * chestHalfR };
-
-    // 4. Waist outer edges (t = 0.58)
-    const waistT = 0.58;
-    const waistMidX = midS.x + (midH.x - midS.x) * waistT;
-    const waistMidY = midS.y + (midH.y - midS.y) * waistT;
-    const defaultWaistHalf = (shoulderW * (1 - waistT) + hipW * waistT) * 0.5 + shoulderW * 0.05;
-    let waistHalfL = contour ? contour.waistHalf * shoulderW : defaultWaistHalf;
-    let waistHalfR = contour ? contour.waistHalf * shoulderW : defaultWaistHalf;
-    if (canSnap) {
-      const waistMax = Math.max(shoulderW * 0.62, hipW * 0.68);
-      waistHalfL = this.raycastMaskEdge(
-        waistMidX,
-        waistMidY,
-        -ux,
-        -uy,
-        shoulderW * 0.3,
-        waistMax,
-        defaultWaistHalf,
-        w,
-        h,
-      );
-      waistHalfR = this.raycastMaskEdge(
-        waistMidX,
-        waistMidY,
-        ux,
-        uy,
-        shoulderW * 0.3,
-        waistMax,
-        defaultWaistHalf,
-        w,
-        h,
-      );
-    }
-    const waistL: Point2D = { x: waistMidX - ux * waistHalfL, y: waistMidY - uy * waistHalfL };
-    const waistR: Point2D = { x: waistMidX + ux * waistHalfR, y: waistMidY + uy * waistHalfR };
-
-    // 5. Hip / hem outer edges (t = 1.0 + slight drape drop)
-    const hemDrop = torsoH * 0.06;
-    const hemCenterX = midH.x + px * hemDrop;
-    const hemCenterY = midH.y + py * hemDrop;
-    const defaultHemHalf = Math.max(hipW * 0.5 + shoulderW * 0.07, shoulderW * 0.44);
-    let hemHalfL = contour ? contour.hemHalf * shoulderW : defaultHemHalf;
-    let hemHalfR = contour ? contour.hemHalf * shoulderW : defaultHemHalf;
-    if (canSnap) {
-      const hemMax = Math.max(hipW * 0.72, shoulderW * 0.66);
-      hemHalfL = this.raycastMaskEdge(
-        hemCenterX,
-        hemCenterY,
-        -ux,
-        -uy,
-        shoulderW * 0.32,
-        hemMax,
-        defaultHemHalf,
-        w,
-        h,
-      );
-      hemHalfR = this.raycastMaskEdge(
-        hemCenterX,
-        hemCenterY,
-        ux,
-        uy,
-        shoulderW * 0.32,
-        hemMax,
-        defaultHemHalf,
-        w,
-        h,
-      );
-    }
-    const hemL: Point2D = { x: hemCenterX - ux * hemHalfL, y: hemCenterY - uy * hemHalfL };
-    const hemR: Point2D = { x: hemCenterX + ux * hemHalfR, y: hemCenterY + uy * hemHalfR };
-    const hemMid: Point2D = {
-      x: (hemL.x + hemR.x) / 2 + px * (torsoH * 0.05),
-      y: (hemL.y + hemR.y) / 2 + py * (torsoH * 0.05),
+    // Armpit fold points along the inner edge of the shoulder/torso seam
+    const armpitDrop = torsoH * 0.26;
+    const armpitInset = shoulderW * 0.03;
+    const armpitL: Point2D = {
+      x: sL.x + ux * armpitInset + px * armpitDrop,
+      y: sL.y + uy * armpitInset + py * armpitDrop,
+    };
+    const armpitR: Point2D = {
+      x: sR.x - ux * armpitInset + px * armpitDrop,
+      y: sR.y - uy * armpitInset + py * armpitDrop,
     };
 
-    // 6. Outer sleeve cuff endpoints snapped perpendicularly to the real upper arm/sleeve width!
+    // Real outer sleeve cuffs aligned to seller/buyer upper-arm vectors (shoulder -> elbow -> wrist)
     const buildSleeve = (
       side: 'left' | 'right',
       anchor: Point2D,
       elbow?: Point2D,
       wrist?: Point2D,
-      syncedHalf?: number,
     ) => {
       const sign = side === 'left' ? -1 : 1;
       let dirX = ux * sign * 0.42 + px * 0.91;
@@ -1631,6 +1302,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
         let vx = ePx - anchor.x;
         let vy = ePy - anchor.y;
         if (wrist) {
+          // Slightly blend wrist direction so bent arms drape sleeve cuffs naturally
           const wPx = wrist.x * w;
           const wPy = wrist.y * h;
           vx = vx * 0.85 + (wPx - ePx) * 0.15;
@@ -1644,52 +1316,62 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
         }
       }
 
+      // Unit normal pointing toward the outer side of the sleeve
       let nx = -dirY;
       let ny = dirX;
-      if ((nx * ux + ny * uy) * sign < 0) {
+      // Ensure normal faces outward from torso center
+      const outDot = (nx * ux + ny * uy) * sign;
+      if (outDot < 0) {
         nx = -nx;
         ny = -ny;
       }
 
       const cuffCenterX = anchor.x + dirX * armLen;
       const cuffCenterY = anchor.y + dirY * armLen;
-      const fallbackHalf = syncedHalf !== undefined ? syncedHalf * shoulderW : shoulderW * 0.15;
+      const halfCuff = shoulderW * 0.15;
 
-      let outHalf = fallbackHalf;
-      let inHalf = fallbackHalf;
-      if (canSnap) {
-        outHalf = this.raycastMaskEdge(
-          cuffCenterX,
-          cuffCenterY,
-          nx,
-          ny,
-          shoulderW * 0.08,
-          shoulderW * 0.28,
-          fallbackHalf,
-          w,
-          h,
-        );
-        inHalf = this.raycastMaskEdge(
-          cuffCenterX,
-          cuffCenterY,
-          -nx,
-          -ny,
-          shoulderW * 0.07,
-          shoulderW * 0.24,
-          fallbackHalf,
-          w,
-          h,
-        );
-      }
-
-      const cuffOuter: Point2D = { x: cuffCenterX + nx * outHalf, y: cuffCenterY + ny * outHalf };
-      const cuffInner: Point2D = { x: cuffCenterX - nx * inHalf, y: cuffCenterY - ny * inHalf };
+      const cuffOuter: Point2D = {
+        x: cuffCenterX + nx * halfCuff,
+        y: cuffCenterY + ny * halfCuff,
+      };
+      const cuffInner: Point2D = {
+        x: cuffCenterX - nx * halfCuff,
+        y: cuffCenterY - ny * halfCuff,
+      };
+      // Angle relative to +Y axis (so canonical sleeve drawn vertically down rotates cleanly onto arm)
       const angle = Math.atan2(dirY, dirX) - Math.PI / 2;
       return { cuffOuter, cuffInner, angle, len: armLen };
     };
 
-    const slL = buildSleeve('left', shL, pose.eL, pose.wL, contour?.cuffHalfL);
-    const slR = buildSleeve('right', shR, pose.eR, pose.wR, contour?.cuffHalfR);
+    const slL = buildSleeve('left', shL, pose.eL, pose.wL);
+    const slR = buildSleeve('right', shR, pose.eR, pose.wR);
+
+    // Waist & rounded bottom hem endpoints
+    const waistT = 0.58;
+    const ease = shoulderW * 0.06;
+    const waistL: Point2D = {
+      x: sL.x + (hL.x - sL.x) * waistT - ux * ease,
+      y: sL.y + (hL.y - sL.y) * waistT - uy * ease,
+    };
+    const waistR: Point2D = {
+      x: sR.x + (hR.x - sR.x) * waistT + ux * ease,
+      y: sR.y + (hR.y - sR.y) * waistT + uy * ease,
+    };
+
+    const hemPad = shoulderW * 0.08;
+    const hemDrop = torsoH * 0.07;
+    const hemL: Point2D = {
+      x: hL.x - ux * hemPad + px * hemDrop,
+      y: hL.y - uy * hemPad + py * hemDrop,
+    };
+    const hemR: Point2D = {
+      x: hR.x + ux * hemPad + px * hemDrop,
+      y: hR.y + uy * hemPad + py * hemDrop,
+    };
+    const hemMid: Point2D = {
+      x: (hemL.x + hemR.x) / 2 + px * (torsoH * 0.05),
+      y: (hemL.y + hemR.y) / 2 + py * (torsoH * 0.05),
+    };
 
     return {
       collarCenter,
@@ -1716,50 +1398,13 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       sleeveLLen: slL.len,
       sleeveRAngle: slR.angle,
       sleeveRLen: slR.len,
-      snapped: canSnap || Boolean(contour),
     };
   }
 
   /**
-   * Smoothly evaluates the actual outer left & right body/cloth contour points at normalized
-   * torso height t in [0..1] across all 4 snapped seam levels (shoulders, chest, waist, hem).
-   */
-  private evalContourSpan(
-    ep: GarmentEndpoints,
-    t: number,
-  ): { left: Point2D; right: Point2D; mid: Point2D; width: number; angle: number } {
-    const tc = Math.max(0, Math.min(1, t));
-    const lerpPt = (a: Point2D, b: Point2D, u: number): Point2D => {
-      const s = 0.5 - 0.5 * Math.cos(u * Math.PI);
-      return { x: a.x + (b.x - a.x) * s, y: a.y + (b.y - a.y) * s };
-    };
-
-    let left: Point2D;
-    let right: Point2D;
-    if (tc <= 0.28) {
-      const u = tc / 0.28;
-      left = lerpPt(ep.shL, ep.armpitL, u);
-      right = lerpPt(ep.shR, ep.armpitR, u);
-    } else if (tc <= 0.58) {
-      const u = (tc - 0.28) / 0.3;
-      left = lerpPt(ep.armpitL, ep.waistL, u);
-      right = lerpPt(ep.armpitR, ep.waistR, u);
-    } else {
-      const u = (tc - 0.58) / 0.42;
-      left = lerpPt(ep.waistL, ep.hemL, u);
-      right = lerpPt(ep.waistR, ep.hemR, u);
-    }
-
-    const mid: Point2D = { x: (left.x + right.x) / 2, y: (left.y + right.y) / 2 };
-    const width = Math.max(12, Math.hypot(right.x - left.x, right.y - left.y));
-    const angle = Math.atan2(right.y - left.y, right.x - left.x);
-    return { left, right, mid, width, angle };
-  }
-
-  /**
-   * Extracts the Seller's real torso edge-to-edge across 16 horizontal strips into the normalized
-   * canonical span x=[48..192] (w=144), so Seller's outer cloth edges always land 1:1 on the
-   * Buyer's snapped outer body/cloth endpoints when wrapped.
+   * Builds a clean anatomical torso cutout (no boxy sleeves attached) mapped into canonical 240x260
+   * space, clipped tightly to the real collar/shoulder/armpit/waist/hem endpoints and optionally
+   * intersected with the MediaPipe segmentation mask.
    */
   private extractTorsoToCanvas(
     video: HTMLVideoElement,
@@ -1773,89 +1418,88 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     const effectiveShW = Math.hypot(ep.shR.x - ep.shL.x, ep.shR.y - ep.shL.y);
     if (effectiveShW < 24 || ep.torsoH < 30) return false;
 
-    const topSpan = this.evalContourSpan(ep, 0);
-    const baseScaleX = CANON_TORSO_W / topSpan.width;
+    const scaleX = (CANON_SHOULDER_W * 1.16) / effectiveShW;
     const scaleY = CANON_TORSO_H / ep.torsoH;
+    const cos = Math.cos(-ep.shoulderAngle);
+    const sin = Math.sin(-ep.shoulderAngle);
 
-    ctx.save();
-    ctx.clearRect(0, 0, CLOTH_W, CLOTH_H);
+    const toCanon = (p: Point2D) => {
+      const dx = p.x - midS.x;
+      const dy = p.y - midS.y;
+      return {
+        x: CANON_MID_X + (dx * cos - dy * sin) * scaleX,
+        y: CANON_TOP_Y + (dx * sin + dy * cos) * scaleY,
+      };
+    };
 
-    const traceCanonMask = () => {
-      const collarRelY = Math.max(10, Math.min(28, (ep.collarCenter.y - midS.y) * scaleY + 18));
-      const cLeft = CANON_TORSO_LEFT;
-      const cRight = CANON_TORSO_LEFT + CANON_TORSO_W;
+    const cCollar = toCanon(ep.collarCenter);
+    const cNeckL = toCanon(ep.neckL);
+    const cNeckR = toCanon(ep.neckR);
+    const cShL = toCanon(ep.shL);
+    const cShR = toCanon(ep.shR);
+    const cArmL = toCanon(ep.armpitL);
+    const cArmR = toCanon(ep.armpitR);
+    const cWaistL = toCanon(ep.waistL);
+    const cWaistR = toCanon(ep.waistR);
+    const cHemL = toCanon(ep.hemL);
+    const cHemR = toCanon(ep.hemR);
+    const cHemMid = toCanon(ep.hemMid);
+
+    const traceTorsoPath = () => {
       ctx.beginPath();
-      ctx.moveTo(cLeft, CANON_TOP_Y + 4);
-      ctx.quadraticCurveTo(cLeft + 24, CANON_TOP_Y - 12, CANON_MID_X - 28, CANON_TOP_Y - 4);
-      ctx.quadraticCurveTo(CANON_MID_X, CANON_TOP_Y + collarRelY, CANON_MID_X + 28, CANON_TOP_Y - 4);
-      ctx.quadraticCurveTo(cRight - 24, CANON_TOP_Y - 12, cRight, CANON_TOP_Y + 4);
-      ctx.lineTo(cRight + 2, CANON_TOP_Y + CANON_TORSO_H + 14);
-      ctx.quadraticCurveTo(CANON_MID_X, CANON_TOP_Y + CANON_TORSO_H + 26, cLeft - 2, CANON_TOP_Y + CANON_TORSO_H + 14);
+      ctx.moveTo(cShL.x, cShL.y);
+      ctx.quadraticCurveTo(
+        (cShL.x + cNeckL.x) / 2,
+        Math.min(cShL.y, cNeckL.y) - 4,
+        cNeckL.x,
+        cNeckL.y,
+      );
+      ctx.quadraticCurveTo(cCollar.x, cCollar.y + 18, cNeckR.x, cNeckR.y);
+      ctx.quadraticCurveTo(
+        (cShR.x + cNeckR.x) / 2,
+        Math.min(cShR.y, cNeckR.y) - 4,
+        cShR.x,
+        cShR.y,
+      );
+      // Curved shoulder cap down to armpit, tapered waist, rounded hem
+      ctx.quadraticCurveTo(cShR.x + 2, (cShR.y + cArmR.y) / 2, cArmR.x, cArmR.y);
+      ctx.quadraticCurveTo(cWaistR.x, cWaistR.y, cHemR.x, cHemR.y);
+      ctx.quadraticCurveTo(cHemMid.x, cHemMid.y, cHemL.x, cHemL.y);
+      ctx.quadraticCurveTo(cWaistL.x, cWaistL.y, cArmL.x, cArmL.y);
+      ctx.quadraticCurveTo(cShL.x - 2, (cShL.y + cArmL.y) / 2, cShL.x, cShL.y);
       ctx.closePath();
     };
 
-    traceCanonMask();
+    ctx.save();
+    ctx.clearRect(0, 0, CLOTH_W, CLOTH_H);
+    traceTorsoPath();
     ctx.clip();
 
-    // Collar cap pixels directly from Seller's real neck/shoulder seam
-    ctx.save();
     ctx.translate(CANON_MID_X, CANON_TOP_Y);
-    ctx.scale(baseScaleX, scaleY);
-    ctx.rotate(-topSpan.angle);
-    ctx.translate(-topSpan.mid.x, -topSpan.mid.y);
+    ctx.scale(scaleX, scaleY);
+    ctx.rotate(-ep.shoulderAngle);
+    ctx.translate(-midS.x, -midS.y);
     ctx.drawImage(video, 0, 0, vw, vh);
-    if (applySegMask && this.segMaskSoftCanvas) {
-      ctx.globalCompositeOperation = 'destination-in';
-      ctx.drawImage(this.segMaskSoftCanvas, 0, 0, vw, vh);
-    }
     ctx.restore();
 
-    // 16 normalized horizontal strips mapping Seller's actual left..right edge into [48..192]
-    const strips = 16;
-    const stripCanonH = (CLOTH_H - CANON_TOP_Y) / strips;
-    const perpSrcX = -Math.sin(ep.shoulderAngle);
-    const perpSrcY = Math.cos(ep.shoulderAngle);
-
-    for (let i = 0; i < strips; i++) {
-      const dstY = CANON_TOP_Y + i * stripCanonH;
-      const tMid = Math.min(1, (dstY + stripCanonH * 0.5 - CANON_TOP_Y) / CANON_TORSO_H);
-      const span = this.evalContourSpan(ep, tMid);
-      const extraPx = Math.max(0, (dstY - CANON_TOP_Y - CANON_TORSO_H) / scaleY);
-      const centerX = span.mid.x + perpSrcX * extraPx;
-      const centerY = span.mid.y + perpSrcY * extraPx;
-      const stripScaleX = CANON_TORSO_W / span.width;
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(CANON_TORSO_LEFT - 4, dstY - 0.5, CANON_TORSO_W + 8, stripCanonH + 2.5);
-      ctx.clip();
-
-      ctx.translate(CANON_MID_X, dstY + stripCanonH * 0.5);
-      ctx.scale(stripScaleX, scaleY);
-      ctx.rotate(-span.angle);
-      ctx.translate(-centerX, -centerY);
-      ctx.drawImage(video, 0, 0, vw, vh);
-      ctx.restore();
-    }
-
+    // Remove wall/background bleed using Seller's real-time segmentation silhouette.
     if (applySegMask && this.segMaskSoftCanvas) {
       ctx.save();
       ctx.globalCompositeOperation = 'destination-in';
       ctx.translate(CANON_MID_X, CANON_TOP_Y);
-      ctx.scale(baseScaleX, scaleY);
-      ctx.rotate(-topSpan.angle);
-      ctx.translate(-topSpan.mid.x, -topSpan.mid.y);
+      ctx.scale(scaleX, scaleY);
+      ctx.rotate(-ep.shoulderAngle);
+      ctx.translate(-midS.x, -midS.y);
       ctx.drawImage(this.segMaskSoftCanvas, 0, 0, vw, vh);
       ctx.restore();
     }
 
-    ctx.restore();
-
+    // Soft feather edge so torso blends cleanly with sleeves & Buyer's body.
     ctx.save();
     ctx.globalCompositeOperation = 'destination-out';
     ctx.strokeStyle = 'rgba(0,0,0,0.42)';
-    ctx.lineWidth = 5;
-    traceCanonMask();
+    ctx.lineWidth = 5.5;
+    traceTorsoPath();
     ctx.stroke();
     ctx.restore();
 
@@ -1922,6 +1566,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       ctx.restore();
     }
 
+    // Feather sleeve cuff & shoulder overlap seam
     ctx.save();
     ctx.globalCompositeOperation = 'destination-out';
     ctx.strokeStyle = 'rgba(0,0,0,0.48)';
@@ -1944,10 +1589,10 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
 
     const drawSide = (sleeveCanvas: HTMLCanvasElement | null, side: 'left' | 'right') => {
       if (!sleeveCanvas) return;
-      const sx = side === 'left' ? CANON_TORSO_LEFT + 2 : CANON_TORSO_LEFT + CANON_TORSO_W - 2;
+      const sx = side === 'left' ? 54 : 186;
       const relAngle = (side === 'left' ? ep.sleeveLAngle : ep.sleeveRAngle) - ep.shoulderAngle;
       ctx.save();
-      ctx.translate(sx, CANON_TOP_Y + 4);
+      ctx.translate(sx, CANON_TOP_Y + 2);
       ctx.rotate(relAngle);
       ctx.drawImage(sleeveCanvas, 0, 0, SLEEVE_W, SLEEVE_H, -30, -14, 60, 86);
       ctx.restore();
@@ -1995,7 +1640,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     if (now - this.lastLumaUpdateMs < 180) return;
     this.lastLumaUpdateMs = now;
 
-    const clothLuma = this.sampleAverageLuminance(clothSource, CANON_TORSO_LEFT + 12, 60, CANON_TORSO_W - 24, 140);
+    const clothLuma = this.sampleAverageLuminance(clothSource, 60, 60, 120, 140);
     const boxW = Math.min(vw, buyerEp.shoulderW * 0.8);
     const boxH = Math.min(vh, buyerEp.torsoH * 0.65);
     const cx = (buyerEp.shL.x + buyerEp.shR.x) / 2;
@@ -2005,6 +1650,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     const buyerLuma = this.sampleAverageLuminance(buyerVideo, bx, by, boxW, boxH);
 
     if (clothLuma && buyerLuma && clothLuma > 18) {
+      // Gently pull cloth luminance halfway toward Buyer's room lighting without washing out blacks/whites.
       const ratio = buyerLuma / clothLuma;
       const target = Math.max(0.78, Math.min(1.24, 1 + (ratio - 1) * 0.45));
       this.smoothedLumaGain = this.smoothedLumaGain * 0.78 + target * 0.22;
@@ -2012,9 +1658,9 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
   }
 
   /**
-   * Maps Seller's normalized garment edge-to-edge onto Buyer's silhouette-snapped outer contour
-   * across 16 overlapping curved strips (shoulders -> chest -> waist -> hem) plus independently
-   * animated sleeves fitted to Buyer's snapped cuff widths.
+   * Warps Seller's torso (12 overlapping curved perspective strips) and independently rotated
+   * left/right sleeves onto the Buyer's live body, with ambient lighting match, directional
+   * contact shading, and Buyer segmentation mask clipping.
    */
   private drawWarpedGarmentOnBuyer(
     ctx: CanvasRenderingContext2D,
@@ -2024,7 +1670,6 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     buyerEp: GarmentEndpoints,
     w: number,
     h: number,
-    isFullFallback: boolean,
   ) {
     const compCanvas = this.buyerCompositeCanvas;
     const compCtx = this.buyerCompositeCtx;
@@ -2036,25 +1681,38 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     }
 
     const fit = this.fitScale();
-    const topSpan = this.evalContourSpan(buyerEp, 0);
-    const buyerTorsoH = buyerEp.torsoH;
-    if (topSpan.width < 24) return;
+    const bSL = buyerEp.shL;
+    const bSR = buyerEp.shR;
+    const bHL = buyerEp.hemL;
+    const bHR = buyerEp.hemR;
 
+    const buyerShoulderW = Math.hypot(bSR.x - bSL.x, bSR.y - bSL.y) * fit;
+    const buyerHipW = Math.max(
+      Math.hypot(bHR.x - bHL.x, bHR.y - bHL.y) * fit,
+      buyerShoulderW * 0.74,
+    );
+    const midS = { x: (bSL.x + bSR.x) / 2, y: (bSL.y + bSR.y) / 2 };
+    const midH = { x: (bHL.x + bHR.x) / 2, y: (bHL.y + bHR.y) / 2 };
+    const buyerTorsoH = Math.max(Math.hypot(midH.x - midS.x, midH.y - midS.y), buyerShoulderW * 1.05);
+    if (buyerShoulderW < 24) return;
+
+    const shoulderAngle = buyerEp.shoulderAngle;
+    const hipAngle = Math.atan2(bHR.y - bHL.y, bHR.x - bHL.x);
+
+    const scaleTopX = buyerShoulderW / (CANON_SHOULDER_W * 1.16);
     const scaleY = buyerTorsoH / CANON_TORSO_H;
 
     compCtx.save();
     compCtx.clearRect(0, 0, w, h);
 
-    // 1. Independent sleeves locked to Buyer's snapped outer shoulder & cuff endpoints.
+    // 1. Independently wrapped sleeves following Buyer's live arm vectors.
     const drawSleeveOnBuyer = (sleeveSrc: CanvasImageSource | null, side: 'left' | 'right') => {
       if (!sleeveSrc) return;
       const anchor = side === 'left' ? buyerEp.shL : buyerEp.shR;
-      const cOut = side === 'left' ? buyerEp.cuffOuterL : buyerEp.cuffOuterR;
-      const cIn = side === 'left' ? buyerEp.cuffInnerL : buyerEp.cuffInnerR;
       const angle = side === 'left' ? buyerEp.sleeveLAngle : buyerEp.sleeveRAngle;
       const len = (side === 'left' ? buyerEp.sleeveLLen : buyerEp.sleeveRLen) * fit;
-      const snappedCuffW = Math.hypot(cOut.x - cIn.x, cOut.y - cIn.y) * fit;
-      const drawW = Math.max(20, snappedCuffW) * (SLEEVE_W / 72);
+      const cuffW = buyerEp.shoulderW * 0.34 * fit;
+      const drawW = cuffW * (SLEEVE_W / 72);
       const drawH = len * (SLEEVE_H / 108);
       const anchorOffX = (SLEEVE_W / 2) * (drawW / SLEEVE_W);
       const anchorOffY = 20 * (drawH / SLEEVE_H);
@@ -2066,93 +1724,84 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       compCtx.restore();
     };
 
-    if (!isFullFallback) {
-      drawSleeveOnBuyer(sleeveL, 'left');
-      drawSleeveOnBuyer(sleeveR, 'right');
-    }
+    drawSleeveOnBuyer(sleeveL, 'left');
+    drawSleeveOnBuyer(sleeveR, 'right');
 
-    // 2. Collar / upper shoulder cap aligned directly to Buyer's snapped shoulder endpoints.
+    // 2. Collar / upper shoulder cap (keeps neckline seated snugly on Buyer's collarbones).
     const capH = 48;
-    const capScaleX = (topSpan.width * fit) / CANON_TORSO_W;
     compCtx.save();
-    compCtx.translate(topSpan.mid.x, topSpan.mid.y);
-    compCtx.rotate(topSpan.angle);
-    if (isFullFallback) {
-      compCtx.drawImage(
-        torsoSource,
-        0,
-        0,
-        CLOTH_W,
-        capH,
-        -CANON_MID_X * capScaleX,
-        -CANON_TOP_Y * scaleY,
-        CLOTH_W * capScaleX,
-        (capH + 2.5) * scaleY,
-      );
-    } else {
-      compCtx.drawImage(
-        torsoSource,
-        CANON_TORSO_LEFT,
-        0,
-        CANON_TORSO_W,
-        capH,
-        (-CANON_TORSO_W / 2) * capScaleX,
-        -CANON_TOP_Y * scaleY,
-        CANON_TORSO_W * capScaleX,
-        (capH + 2.5) * scaleY,
-      );
-    }
+    compCtx.translate(midS.x, midS.y);
+    compCtx.rotate(shoulderAngle);
+    compCtx.drawImage(
+      torsoSource,
+      0,
+      0,
+      CLOTH_W,
+      capH,
+      -CANON_MID_X * scaleTopX,
+      -CANON_TOP_Y * scaleY,
+      CLOTH_W * scaleTopX,
+      (capH + 2.5) * scaleY,
+    );
     compCtx.restore();
 
-    // 3. 16 overlapping strips mapping Seller's outer edge straight onto Buyer's real silhouette span!
-    const strips = 16;
+    // 3. 12 overlapping curved horizontal strips (shoulder->waist->hem taper + subtle yaw curve).
+    const strips = 12;
     const startY = CANON_TOP_Y;
     const stripSrcH = (CLOTH_H - startY) / strips;
-    const perpX = -Math.sin(buyerEp.shoulderAngle);
-    const perpY = Math.cos(buyerEp.shoulderAngle);
-    const alongX = Math.cos(buyerEp.shoulderAngle);
-    const alongY = Math.sin(buyerEp.shoulderAngle);
+    const perpX = -Math.sin(shoulderAngle);
+    const perpY = Math.cos(shoulderAngle);
+    const alongX = Math.cos(shoulderAngle);
+    const alongY = Math.sin(shoulderAngle);
 
     for (let i = 0; i < strips; i++) {
       const sy = startY + i * stripSrcH;
-      const tMid = Math.min(1, (sy + stripSrcH * 0.5 - startY) / CANON_TORSO_H);
-      const span = this.evalContourSpan(buyerEp, tMid);
-      const curW = span.width * fit;
-      const extraY = Math.max(0, (sy - startY - CANON_TORSO_H) * scaleY);
-      const yawShift = Math.sin(tMid * Math.PI) * buyerEp.yawOffset * buyerEp.shoulderW * 0.16;
+      const t = Math.min(1, (sy - startY) / CANON_TORSO_H);
+      const tNext = Math.min(1, (sy + stripSrcH - startY) / CANON_TORSO_H);
+      const tMid = (t + tNext) / 2;
 
-      const cx = span.mid.x + perpX * extraY + alongX * yawShift;
-      const cy = span.mid.y + perpY * extraY + alongY * yawShift;
+      const curW = buyerShoulderW + (buyerHipW - buyerShoulderW) * tMid;
+      const curScaleX = curW / (CANON_SHOULDER_W * 1.16);
+      const curAngle = shoulderAngle + (hipAngle - shoulderAngle) * tMid;
+
+      // Subtle cylindrical perspective wrap when turning left or right.
+      const yawShift = Math.sin(tMid * Math.PI) * buyerEp.yawOffset * buyerShoulderW * 0.22;
+
+      let cx: number;
+      let cy: number;
+      if (sy - startY <= CANON_TORSO_H) {
+        cx = midS.x + (midH.x - midS.x) * t + alongX * yawShift;
+        cy = midS.y + (midH.y - midS.y) * t + alongY * yawShift;
+      } else {
+        const extraY = (sy - startY - CANON_TORSO_H) * scaleY;
+        cx = midH.x + perpX * extraY + alongX * yawShift;
+        cy = midH.y + perpY * extraY + alongY * yawShift;
+      }
+
+      const drawW = CLOTH_W * curScaleX;
       const drawH = (stripSrcH + 3) * scaleY;
-      const srcH = Math.min(stripSrcH + 2.5, CLOTH_H - sy);
 
       compCtx.save();
       compCtx.translate(cx, cy);
-      compCtx.rotate(span.angle);
-      if (isFullFallback) {
-        const sX = curW / CANON_TORSO_W;
-        const drawW = CLOTH_W * sX;
-        compCtx.drawImage(torsoSource, 0, sy, CLOTH_W, srcH, -drawW / 2, 0, drawW, drawH);
-      } else {
-        compCtx.drawImage(
-          torsoSource,
-          CANON_TORSO_LEFT,
-          sy,
-          CANON_TORSO_W,
-          srcH,
-          -curW / 2,
-          0,
-          curW,
-          drawH,
-        );
-      }
+      compCtx.rotate(curAngle);
+      compCtx.drawImage(
+        torsoSource,
+        0,
+        sy,
+        CLOTH_W,
+        Math.min(stripSrcH + 2.5, CLOTH_H - sy),
+        -drawW / 2,
+        0,
+        drawW,
+        drawH,
+      );
       compCtx.restore();
     }
 
-    // 4. Directional cylindrical contact shading around sides & collar
+    // 4. Subtle directional contact shading for realistic fabric volume around sides & collar.
     compCtx.save();
     compCtx.globalCompositeOperation = 'source-atop';
-    const sideGrad = compCtx.createLinearGradient(buyerEp.shL.x, topSpan.mid.y, buyerEp.shR.x, topSpan.mid.y);
+    const sideGrad = compCtx.createLinearGradient(bSL.x, midS.y, bSR.x, midS.y);
     sideGrad.addColorStop(0, 'rgba(0, 0, 0, 0.22)');
     sideGrad.addColorStop(0.2, 'rgba(255, 255, 255, 0.05)');
     sideGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0.08)');
@@ -2161,19 +1810,14 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     compCtx.fillStyle = sideGrad;
     compCtx.fillRect(0, 0, w, h);
 
-    const collarGrad = compCtx.createLinearGradient(
-      topSpan.mid.x,
-      topSpan.mid.y - 12,
-      topSpan.mid.x,
-      topSpan.mid.y + buyerTorsoH * 0.28,
-    );
+    const collarGrad = compCtx.createLinearGradient(midS.x, midS.y - 12, midS.x, midS.y + buyerTorsoH * 0.28);
     collarGrad.addColorStop(0, 'rgba(0, 0, 0, 0.22)');
     collarGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
     compCtx.fillStyle = collarGrad;
     compCtx.fillRect(0, 0, w, h);
     compCtx.restore();
 
-    // 5. Clip strictly to Buyer's real-time silhouette mask (zero wall bleed)
+    // 5. Clip wrapped cloth to Buyer's real-time silhouette mask (prevents wall overhang).
     if (this.hasSegMask && this.segMaskSoftCanvas) {
       compCtx.save();
       compCtx.globalCompositeOperation = 'destination-in';
@@ -2183,6 +1827,7 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
 
     compCtx.restore();
 
+    // Composite onto live camera frame with ambient lighting gain match.
     ctx.save();
     ctx.globalAlpha = 0.96;
     try {
@@ -2196,20 +1841,25 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
 
   private drawGarmentOutline(
     ctx: CanvasRenderingContext2D,
-    ep: GarmentEndpoints,
+    pose: PoseQuad,
+    w: number,
+    h: number,
     isSeller: boolean,
   ) {
-    const accent = isSeller ? 'rgba(16, 185, 129, 0.95)' : 'rgba(56, 189, 248, 0.95)';
-    const fillTint = isSeller ? 'rgba(16, 185, 129, 0.10)' : 'rgba(56, 189, 248, 0.05)';
+    const ep = this.computeGarmentEndpoints(pose, w, h);
+    if (!ep) return;
+
+    const accent = isSeller ? 'rgba(16, 185, 129, 0.95)' : 'rgba(56, 189, 248, 0.9)';
+    const fillTint = isSeller ? 'rgba(16, 185, 129, 0.11)' : 'rgba(56, 189, 248, 0.06)';
     const dotColor = isSeller ? '#10b981' : '#38bdf8';
 
     ctx.save();
     ctx.fillStyle = fillTint;
     ctx.strokeStyle = accent;
-    ctx.lineWidth = isSeller ? 2.2 : 1.9;
+    ctx.lineWidth = isSeller ? 2.2 : 1.8;
     ctx.setLineDash([6, 4]);
 
-    // Torso seam outline along actual snapped outer body/cloth endpoints
+    // Torso seam outline along actual cloth endpoints (collar, shoulders, armpits, waist, hem)
     ctx.beginPath();
     ctx.moveTo(ep.shL.x, ep.shL.y);
     ctx.quadraticCurveTo((ep.shL.x + ep.neckL.x) / 2, ep.neckL.y - 3, ep.neckL.x, ep.neckL.y);
@@ -2224,7 +1874,12 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     ctx.stroke();
 
     // Left & right sleeve cuff outlines
-    const drawSleeveOutline = (sh: Point2D, cOut: Point2D, cIn: Point2D, armpit: Point2D) => {
+    const drawSleeveOutline = (
+      sh: Point2D,
+      cOut: Point2D,
+      cIn: Point2D,
+      armpit: Point2D,
+    ) => {
       ctx.beginPath();
       ctx.moveTo(sh.x, sh.y);
       ctx.lineTo(cOut.x, cOut.y);
@@ -2237,27 +1892,21 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     drawSleeveOutline(ep.shL, ep.cuffOuterL, ep.cuffInnerL, ep.armpitL);
     drawSleeveOutline(ep.shR, ep.cuffOuterR, ep.cuffInnerR, ep.armpitR);
 
+    // Endpoint anchor dots on every garment seam corner
     ctx.setLineDash([]);
-
-    // Crisp outer-edge anchor rings on snapped boundary points
-    const edgePts = [
+    const primaryPts = [
+      ep.collarCenter,
       ep.shL,
       ep.shR,
       ep.cuffOuterL,
+      ep.cuffInnerL,
       ep.cuffOuterR,
-      ep.waistL,
-      ep.waistR,
+      ep.cuffInnerR,
       ep.hemL,
       ep.hemR,
-    ];
-    const primaryPts = [
-      ep.collarCenter,
-      ep.cuffInnerL,
-      ep.cuffInnerR,
       ep.hemMid,
-      ...edgePts,
     ];
-    const secondaryPts = [ep.neckL, ep.neckR, ep.armpitL, ep.armpitR];
+    const secondaryPts = [ep.neckL, ep.neckR, ep.armpitL, ep.armpitR, ep.waistL, ep.waistR];
 
     for (const pt of secondaryPts) {
       ctx.beginPath();
@@ -2268,27 +1917,15 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
       ctx.lineWidth = 1.4;
       ctx.stroke();
     }
-
     for (const pt of primaryPts) {
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 5.2, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, isSeller ? 5.5 : 4.5, 0, Math.PI * 2);
       ctx.fillStyle = dotColor;
       ctx.fill();
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1.8;
       ctx.stroke();
     }
-
-    if (ep.snapped) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
-      ctx.lineWidth = 1.4;
-      for (const pt of edgePts) {
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 8.5, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
-
     ctx.restore();
   }
 
@@ -2296,13 +1933,13 @@ export class App implements OnInit, AfterViewInit, OnDestroy {
     const drawingUtils = new DrawingUtils(ctx);
     const isSeller = this.role() === 'seller';
     drawingUtils.drawConnectors(landmarks, PoseLandmarker.POSE_CONNECTIONS, {
-      color: isSeller ? 'rgba(16, 185, 129, 0.22)' : 'rgba(56, 189, 248, 0.22)',
-      lineWidth: 1.2,
+      color: isSeller ? 'rgba(16, 185, 129, 0.35)' : 'rgba(56, 189, 248, 0.35)',
+      lineWidth: 1.5,
     });
     drawingUtils.drawLandmarks(landmarks, {
-      radius: 1.8,
-      color: isSeller ? 'rgba(52, 211, 153, 0.45)' : 'rgba(56, 189, 248, 0.45)',
-      lineWidth: 0.8,
+      radius: 2,
+      color: isSeller ? 'rgba(52, 211, 153, 0.6)' : 'rgba(56, 189, 248, 0.6)',
+      lineWidth: 1,
     });
   }
 
